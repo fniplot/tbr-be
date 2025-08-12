@@ -1,0 +1,329 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  app
+
+  Sample SAM Template for app
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: "tbr-be"
+    Description: "Project name for resource naming"
+
+  VPCCIDR:
+    # VPCでの選択基準：
+    # • **10.0.0.0/16**：AWS VPCで最も一般的、他システムとの競合が少ない
+    # • **172.16.0.0/16**：Dockerのデフォルトネットワークと競合する可能性
+    # • **192.168.0.0/16**：家庭用ネットワークと競合する可能性
+    Type: String
+    Default: 192.168.1.0/24 # IPアドレス(256)
+
+  PublicSubnet1A:
+    Type: String
+    Default: 192.168.1.0/28 # 16個のIPアドレス（AWS予約分を除くと11個利用可能）
+
+  PublicSubnet1C:
+    Type: String
+    Default: 192.168.1.16/28 # 16個のIPアドレス（AWS予約分を除くと11個利用可能）
+
+Mappings:
+  # Parameters で設定した値はスタック生成時に固定となるため、
+  # 途中で変更することできない仕様となっています。そのため、
+  # 後から変更できるように Mappings で値を設定します。
+  ImportValue:
+    SourcePeerVpcCidr:
+      Cidr: "192.168.0.0/24"
+    VpcPeeringConnectionId:
+      Id: pcx-06080ca64707dde74
+
+Globals:
+  Function:
+    Timeout: 3
+
+Resources:
+  # =============================================================================
+  # ALB を設定するための VPC 設定
+  # =============================================================================
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VPCCIDR
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-vpc
+        - Key: Project
+          Value: !Ref ProjectName
+
+  PublicSubnet1a:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PublicSubnet1A
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-public-subnet-1a"
+        - Key: Project
+          Value: !Ref ProjectName
+
+  PublicSubnet1c:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PublicSubnet1C
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-public-subnet-1c"
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # =============================================================================
+  # ネットワーク接続するために必要なリソースを作成
+  # =============================================================================
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-igw"
+        - Key: Project
+          Value: !Ref ProjectName
+
+  AttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-public-route-table"
+        - Key: Project
+          Value: !Ref ProjectName
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: AttachGateway
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  # ターゲット VPC 側のルート
+  TargetVpcRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: !FindInMap [ImportValue, SourcePeerVpcCidr, Cidr] # ソース VPC の CIDR
+      VpcPeeringConnectionId:
+        !FindInMap [ImportValue, VpcPeeringConnectionId, Id]
+
+  # サブネット関連付け
+  Subnet1ARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1a
+      RouteTableId: !Ref PublicRouteTable
+
+  Subnet1CRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1c
+      RouteTableId: !Ref PublicRouteTable
+
+  # =============================================================================
+  # ALB の設定
+  # =============================================================================
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      VpcId: !Ref VPC
+      GroupDescription: "Security group for ALB"
+      SecurityGroupIngress:
+        - CidrIp: 0.0.0.0/0
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-alb-sg"
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # アプリケーションロードバランサー（内部）
+  #
+  # 注意事項
+  #  - スキームは internal をしたため外部からアクセスすることができない。そのため、専用の EC2 を立ち上げる必要がある。
+  ApplicationLoadBalancerInternal:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub ${ProjectName}-internal-alb
+      Scheme: internal
+      Type: application
+      Subnets:
+        - !Ref PublicSubnet1a
+        - !Ref PublicSubnet1c
+      SecurityGroups:
+        - !Ref ALBSecurityGroup
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # ALBターゲットグループ
+  # TODO: Lambda と Targets を紐付ける際は、一度空のターゲットグループを作成し、
+  #       AWS::Lambda::Permission を作成後に、Targets を紐付けなければいけない。
+  ALBInternalTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${ProjectName}-lambda-target-group"
+      TargetType: lambda
+      HealthCheckEnabled: false # Lambdaの場合は通常false
+      Targets:
+        - Id: !GetAtt HelloWorldFunction.Arn
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-lambda-target-group"
+
+  # ALBリスナー
+  ALBInternalListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancerInternal
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          ForwardConfig:
+            TargetGroups:
+              - TargetGroupArn: !Ref ALBInternalTargetGroup
+        # TODO: 固定レスポンスの設定を付与する記述を今後の学習のために
+        #       残しています。
+        # - Type: fixed-response
+        #   FixedResponseConfig:
+        #     StatusCode: 200
+        #     ContentType: "application/json"
+        #     MessageBody: |
+        #       {
+        #         "message": "Hello from tbr-be ALB",
+        #         "status": "success",
+        #         "service": "tbr-be-internal"
+        #       }
+
+  # AWS Lambda
+  HelloWorldFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: app.lambdaHandler
+      Runtime: nodejs18.x
+      Architectures:
+        - x86_64
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: "es2020"
+        Sourcemap: true
+        EntryPoints:
+          - app.ts
+
+  # このリソースを作成したタイミングで
+  # Lambda のトリガーに紐付く
+  HelloWorldFunctionPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref HelloWorldFunction
+      Principal: elasticloadbalancing.amazonaws.com
+      SourceArn: !GetAtt ALBInternalTargetGroup.TargetGroupArn
+
+  # セキュリティグループ
+  BastionSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      VpcId: !Ref VPC
+      GroupDescription: "Security group for bastion host"
+      SecurityGroupEgress:
+        # SSM 用 HTTPS 通信のみ許可
+        - CidrIp: 0.0.0.0/0
+          IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          Description: "HTTPS for SSM endpoints"
+        # ALB 用 HTTP 通信
+        - CidrIp: !Ref VPCCIDR
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          Description: "HTTP for internal ALB access"
+        # # 全ポート、全IPアドレスを許可（確認用）
+        # - CidrIp: 0.0.0.0/0
+        #   IpProtocol: -1
+        #   FromPort: -1
+        #   ToPort: -1
+
+  # IAMロール
+  SSMRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  SSMInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref SSMRole
+
+  # EC2インスタンス
+  BastionHost:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: ami-0d52744d6551d851e
+      InstanceType: t3.micro
+      SubnetId: !Ref PublicSubnet1a
+      SecurityGroupIds:
+        - !Ref BastionSecurityGroup
+      IamInstanceProfile: !Ref SSMInstanceProfile
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-client"
+
+  # # VPCピアリング接続の作成
+  # VPCPeeringConnection:
+  #   Type: AWS::EC2::VPCPeeringConnection
+  #   Properties:
+  #     VpcId: !Ref VPC
+  #     PeerVpcId: !Ref TargetVPC
+  #     PeerRegion: ap-northeast-1
+  #     Tags:
+  #       - Key: Name
+  #         Value: !Sub "${ProjectName}-vpc-peering"
+
+Outputs:
+  # 今後の学習のために残します。理由は、以下をコメントを
+  # 削除することで API Gateway を削除することが可能です。
+  # HelloWorldApi:
+  #   Description: "API Gateway endpoint URL for Prod stage for Hello World function"
+  #   Value: !Sub "https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/hello/"
+  HelloWorldFunction:
+    Description: "Hello World Lambda Function ARN"
+    Value: !GetAtt HelloWorldFunction.Arn
+  HelloWorldFunctionIamRole:
+    Description: "Implicit IAM Role created for Hello World function"
+    Value: !GetAtt HelloWorldFunctionRole.Arn

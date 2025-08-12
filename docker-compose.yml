@@ -1,0 +1,42 @@
+version: "3"
+
+services:
+  project:
+    container_name: tbr_be_project
+    build:
+      context: ./
+      args:
+        - USER_ID=${UID:-1000}
+        - GROUP_ID=${GID:-1000}
+        - DYNAMIC_USER=${DYNAMIC_USER:-appuser}
+        - DYNAMIC_HOME=${DYNAMIC_HOME:-/home/appuser}
+      dockerfile: Dockerfile
+    tty: true
+    user: "${UID:-1000}:${GID:-1000}"
+    # environment:
+    #   - HOME=${DYNAMIC_HOME:-/home/appuser}
+    #   - USER=${DYNAMIC_USER:-appuser}
+    #   - WORKSPACE=${WORKSPACE:-/workspace}
+    volumes:
+      # - /etc/group:/etc/group:ro
+      # - /etc/passwd:/etc/passwd:ro
+      # - "${DYNAMIC_HOME:-/tmp/home}:${DYNAMIC_HOME:-/home/appuser}"
+      - "${DYNAMIC_HOME}/.aws:${DYNAMIC_HOME}/.aws:ro"
+      - .:/workspace
+    working_dir: ${WORKSPACE:-/workspace}
+
+  # app:
+  #   container_name: tbr_be_app
+  #   build:
+  #     context: ./app
+  #     dockerfile: Dockerfile
+  #   tty: true
+  #   volumes:
+  #     - /etc/group:/etc/group:ro
+  #     - /etc/passwd:/etc/passwd:ro
+  #     # - ./app:/app
+  #   # working_dir: /app
+  #   # ports:
+  #   #   - 80:3000
+  #   # command: yarn dev
+  #   restart: always
